@@ -42,6 +42,7 @@ const App: React.FC = () => {
   const [cards, setCards] = useState<CardData[]>([]);
   const [activeCard, setActiveCard] = useState<CardData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -69,32 +70,49 @@ const App: React.FC = () => {
   };
 
   useEffect(() => {
+    let booted = false;
+
     const initApp = async () => {
-      const { data: { session } } = await supabase.auth.getSession();
-      setAuthSession(session);
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        setAuthSession(session);
 
-      if (session) {
-        await fetchProfile(session.user.id);
-      }
-
-      const urlParams = new URLSearchParams(window.location.search);
-      const sessionIdFromUrl = urlParams.get('session');
-
-      if (sessionIdFromUrl) {
-        const { data, error } = await supabase
-          .from('sessions')
-          .select('*')
-          .eq('id', sessionIdFromUrl)
-          .maybeSingle();
-        
-        if (data && !error) {
-          setCurrentSession(data);
+        if (session) {
+          await fetchProfile(session.user.id);
         }
+
+        const urlParams = new URLSearchParams(window.location.search);
+        const sessionIdFromUrl = urlParams.get('session');
+
+        if (sessionIdFromUrl) {
+          const { data, error } = await supabase
+            .from('sessions')
+            .select('*')
+            .eq('id', sessionIdFromUrl)
+            .maybeSingle();
+
+          if (data && !error) {
+            setCurrentSession(data);
+          }
+        }
+      } catch (err) {
+        console.error('Failed to initialize app:', err);
+        setBootError(err instanceof Error ? err.message : String(err));
+      } finally {
+        booted = true;
+        setLoading(false);
       }
-      setLoading(false);
     };
 
     initApp();
+
+    // If boot hangs (network blackhole, hung refresh-token call), surface it
+    // instead of spinning forever.
+    const bootTimeout = window.setTimeout(() => {
+      if (!booted) {
+        setBootError('Startup timed out after 15 seconds. Check your connection and retry.');
+      }
+    }, 15000);
 
     const {
       data: { subscription },
@@ -110,7 +128,10 @@ const App: React.FC = () => {
       }
     });
 
-    return () => subscription.unsubscribe();
+    return () => {
+      window.clearTimeout(bootTimeout);
+      subscription.unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -306,6 +327,26 @@ const App: React.FC = () => {
     window.history.pushState({}, '', url.toString());
     setCurrentSession(null);
   };
+
+  if (bootError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6 bg-gray-100">
+        <div className="bg-white border border-red-200 rounded-lg p-6 max-w-lg text-center">
+          <h1 className="text-lg font-semibold text-red-700 mb-3">Failed to load the app</h1>
+          <pre className="font-mono text-sm text-red-700 text-left whitespace-pre-wrap break-words mb-4">{bootError}</pre>
+          <p className="text-sm text-gray-500 mb-4">
+            Try refreshing the page. If it keeps happening, check the browser console (F12).
+          </p>
+          <button
+            onClick={() => window.location.reload()}
+            className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm hover:bg-indigo-700"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (loading) {
     return (
