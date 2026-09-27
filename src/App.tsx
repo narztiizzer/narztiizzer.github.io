@@ -22,11 +22,19 @@ import {
 } from '@dnd-kit/core';
 import { arrayMove } from '@dnd-kit/sortable';
 import { v4 as uuidv4 } from 'uuid';
-import type { Session as SupabaseSession } from '@supabase/supabase-js';
 import type { CardData, Session, BoardConfig, Profile } from './types';
+import { readBootCache, writeBootCache, clearBootCache, hasSessionParam } from './utils/bootCache';
+
+/**
+ * Minimal session shape the UI actually needs (user identity only).
+ * Supabase's full `Session` satisfies this, and so does the boot-cache
+ * reconstruction — which deliberately carries no tokens, because the
+ * Supabase client (not React state) is what signs network requests.
+ */
+type AppSession = { user: { id: string } };
 
 const App: React.FC = () => {
-  const [authSession, setAuthSession] = useState<SupabaseSession | null>(null);
+  const [authSession, setAuthSession] = useState<AppSession | null>(null);
   const [userProfile, setUserProfile] = useState<Profile | null>(null);
   const [guestName, setGuestName] = useState<string | null>(localStorage.getItem('guestName'));
   const [guestId] = useState<string>(() => {
@@ -41,8 +49,10 @@ const App: React.FC = () => {
   const [boards] = useState<BoardConfig[]>(boardsConfig.boards);
   const [cards, setCards] = useState<CardData[]>([]);
   const [activeCard, setActiveCard] = useState<CardData | null>(null);
+  // Boot is non-blocking: state is seeded from the local boot cache and
+  // corrected by a background reconcile, so the initial paint can never hang
+  // on the network.
   const [loading, setLoading] = useState(true);
-  const [bootError, setBootError] = useState<string | null>(null);
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -55,25 +65,25 @@ const App: React.FC = () => {
   const currentAuthorId = authSession?.user?.id || guestId;
   const userName = userProfile?.nickname || guestName || 'Anonymous';
 
-  const fetchProfile = async (userId: string) => {
+  const fetchProfile = async (userId: string): Promise<Profile | null> => {
     const { data, error } = await supabase
       .from('profiles')
       .select('*')
       .eq('id', userId)
       .maybeSingle();
-    
+
     if (data && !error) {
       setUserProfile(data);
-    } else {
-      setUserProfile({ id: userId, nickname: null, updated_at: '' });
+      return data;
     }
+    const fallback: Profile = { id: userId, nickname: null, updated_at: '' };
+    setUserProfile(fallback);
+    return fallback;
   };
 
   useEffect(() => {
-    let booted = false;
-
     // Race a promise against a timeout so a hung request fails fast with a
-    // message that says WHICH step hung, instead of hitting the 15s global.
+    // message that says WHICH step hung, instead of hanging forever.
     const withTimeout = async <T,>(ms: number, step: string, p: PromiseLike<T>): Promise<T> => {
       let timer: number | undefined;
       const timeout = new Promise<never>((_, reject) => {
@@ -89,56 +99,83 @@ const App: React.FC = () => {
       }
     };
 
-    const initApp = async () => {
+    // Non-blocking boot:
+    // 1. Paint immediately from the local boot cache (or the Auth screen) —
+    //    no network call is awaited before setLoading(false), so boot can
+    //    never hang on Supabase.
+    // 2. Reconcile in the background: ask Supabase for the real session and,
+    //    if it disagrees with the cache (logged out elsewhere, dead token,
+    //    different user), correct the state. The UI may "jump" once.
+    const cached = readBootCache();
+    if (cached) {
+      setAuthSession({ user: { id: cached.userId } });
+      setUserProfile({ id: cached.userId, nickname: cached.nickname, updated_at: '' });
+      setLoading(false);
+    } else if (!hasSessionParam()) {
+      setLoading(false);
+    }
+    // The one remaining wait: no cache AND a shared ?session= link — most
+    // likely a first-time guest, and currentSession only resolves in the
+    // background. Keep the spinner until reconcile knows which screen to
+    // show (it clears loading on every exit path; the backstop timer below
+    // guarantees the spinner can never hang either).
+    const loadingBackstop = window.setTimeout(() => setLoading(false), 15000);
+
+    const reconcile = async () => {
       try {
-        const { data: { session } } = await withTimeout(8000, 'Auth check', supabase.auth.getSession());
-        setAuthSession(session);
+        const { data: { session } } = await withTimeout(10000, 'Auth check', supabase.auth.getSession());
 
         if (session) {
-          await withTimeout(8000, 'Profile fetch', fetchProfile(session.user.id));
-        }
+          const profile = await withTimeout(10000, 'Profile fetch', fetchProfile(session.user.id));
+          // Keep the cache current for next time (only after a successful
+          // profile read, so we never cache a nickname we couldn't verify).
+          writeBootCache(session.user.id, profile?.nickname ?? null);
 
-        const urlParams = new URLSearchParams(window.location.search);
-        const sessionIdFromUrl = urlParams.get('session');
-
-        if (sessionIdFromUrl) {
-          const { data, error } = await withTimeout(8000, 'Session lookup', supabase
-            .from('sessions')
-            .select('*')
-            .eq('id', sessionIdFromUrl)
-            .maybeSingle());
-
-          if (data && !error) {
-            setCurrentSession(data);
+          const urlParams = new URLSearchParams(window.location.search);
+          const sessionIdFromUrl = urlParams.get('session');
+          if (sessionIdFromUrl) {
+            const { data, error } = await withTimeout(10000, 'Session lookup', supabase
+              .from('sessions')
+              .select('*')
+              .eq('id', sessionIdFromUrl)
+              .maybeSingle());
+            if (data && !error) setCurrentSession(data);
+          }
+        } else {
+          // Real session says logged out — the cache was stale (or there was
+          // none). Fall back to the Auth screen, mirroring onAuthStateChange.
+          setAuthSession(null);
+          setUserProfile(null);
+          clearBootCache();
+          if (!new URLSearchParams(window.location.search).has('session')) {
+            setCurrentSession(null);
           }
         }
+        // Whichever way the real session resolved, the screen to show is now
+        // known — end the guest-link wait (no-op if loading already cleared).
+        setLoading(false);
       } catch (err) {
-        console.error('Failed to initialize app:', err);
-        setBootError(err instanceof Error ? err.message : String(err));
-      } finally {
-        booted = true;
+        // Reconcile could not verify (network timeout, etc.). Keep whatever
+        // the cache painted; if there was no cache, fall through to the Auth
+        // screen. Supabase will surface the real error on the next actual
+        // request. Boot itself already succeeded.
+        console.error('Boot reconcile failed (app continues from cache):', err);
         setLoading(false);
       }
     };
 
-    initApp();
-
-    // Last-resort backstop if boot hangs (each step already has its own 8s
-    // timeout; worst case is three sequential steps at ~8s each).
-    const bootTimeout = window.setTimeout(() => {
-      if (!booted) {
-        setBootError('Startup timed out after 30 seconds. Check your connection and retry.');
-      }
-    }, 30000);
+    reconcile();
 
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange(async (_event, session) => {
       setAuthSession(session);
       if (session) {
-        await fetchProfile(session.user.id);
+        const profile = await fetchProfile(session.user.id);
+        writeBootCache(session.user.id, profile?.nickname ?? null);
       } else {
         setUserProfile(null);
+        clearBootCache();
         if (!new URLSearchParams(window.location.search).has('session')) {
           setCurrentSession(null);
         }
@@ -146,7 +183,7 @@ const App: React.FC = () => {
     });
 
     return () => {
-      window.clearTimeout(bootTimeout);
+      window.clearTimeout(loadingBackstop);
       subscription.unsubscribe();
     };
   }, []);
@@ -344,26 +381,6 @@ const App: React.FC = () => {
     window.history.pushState({}, '', url.toString());
     setCurrentSession(null);
   };
-
-  if (bootError) {
-    return (
-      <div className="min-h-screen flex items-center justify-center p-6 bg-gray-100">
-        <div className="bg-white border border-red-200 rounded-lg p-6 max-w-lg text-center">
-          <h1 className="text-lg font-semibold text-red-700 mb-3">Failed to load the app</h1>
-          <pre className="font-mono text-sm text-red-700 text-left whitespace-pre-wrap break-words mb-4">{bootError}</pre>
-          <p className="text-sm text-gray-500 mb-4">
-            Try refreshing the page. If it keeps happening, check the browser console (F12).
-          </p>
-          <button
-            onClick={() => window.location.reload()}
-            className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm hover:bg-indigo-700"
-          >
-            Retry
-          </button>
-        </div>
-      </div>
-    );
-  }
 
   if (loading) {
     return (
