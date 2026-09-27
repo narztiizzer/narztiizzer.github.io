@@ -72,24 +72,41 @@ const App: React.FC = () => {
   useEffect(() => {
     let booted = false;
 
+    // Race a promise against a timeout so a hung request fails fast with a
+    // message that says WHICH step hung, instead of hitting the 15s global.
+    const withTimeout = async <T,>(ms: number, step: string, p: PromiseLike<T>): Promise<T> => {
+      let timer: number | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(
+          () => reject(new Error(`${step} did not respond within ${ms / 1000}s`)),
+          ms
+        );
+      });
+      try {
+        return await Promise.race([Promise.resolve(p), timeout]);
+      } finally {
+        window.clearTimeout(timer);
+      }
+    };
+
     const initApp = async () => {
       try {
-        const { data: { session } } = await supabase.auth.getSession();
+        const { data: { session } } = await withTimeout(8000, 'Auth check', supabase.auth.getSession());
         setAuthSession(session);
 
         if (session) {
-          await fetchProfile(session.user.id);
+          await withTimeout(8000, 'Profile fetch', fetchProfile(session.user.id));
         }
 
         const urlParams = new URLSearchParams(window.location.search);
         const sessionIdFromUrl = urlParams.get('session');
 
         if (sessionIdFromUrl) {
-          const { data, error } = await supabase
+          const { data, error } = await withTimeout(8000, 'Session lookup', supabase
             .from('sessions')
             .select('*')
             .eq('id', sessionIdFromUrl)
-            .maybeSingle();
+            .maybeSingle());
 
           if (data && !error) {
             setCurrentSession(data);
@@ -106,13 +123,13 @@ const App: React.FC = () => {
 
     initApp();
 
-    // If boot hangs (network blackhole, hung refresh-token call), surface it
-    // instead of spinning forever.
+    // Last-resort backstop if boot hangs (each step already has its own 8s
+    // timeout; worst case is three sequential steps at ~8s each).
     const bootTimeout = window.setTimeout(() => {
       if (!booted) {
-        setBootError('Startup timed out after 15 seconds. Check your connection and retry.');
+        setBootError('Startup timed out after 30 seconds. Check your connection and retry.');
       }
-    }, 15000);
+    }, 30000);
 
     const {
       data: { subscription },
