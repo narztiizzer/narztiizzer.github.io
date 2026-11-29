@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { supabase } from '../services/supabase';
 import { type Session } from '../types';
 import { Plus, Layout, Calendar, ChevronRight } from 'lucide-react';
+import { getOrCreateIdempotencyKey, isUniqueViolation } from '../utils/idempotencyKey';
 
 interface SessionDashboardProps {
   onSelectSession: (session: Session) => void;
@@ -11,49 +12,95 @@ const SessionDashboard: React.FC<SessionDashboardProps> = ({ onSelectSession }) 
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loading, setLoading] = useState(true);
   const [isCreating, setIsCreating] = useState(false);
+  // Guards the insert itself against a double-submit (pressing Create & Join
+  // twice before the first request resolves). Kept separate from isCreating,
+  // which only controls whether the modal is open. The ref is a synchronous
+  // lock (state updates are async and could let two same-tick submits both
+  // pass the check); the state drives the button's disabled/label UI.
+  const submittingRef = useRef(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  // Shown briefly when a duplicate insert is rejected by the DB (23505).
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<number | null>(null);
   const [newSessionTitle, setNewSessionTitle] = useState('');
 
   useEffect(() => {
-    fetchSessions();
+    // One-time load on mount. The async IIFE keeps any setState behind an
+    // await (so the effect body itself does no synchronous setState), and the
+    // mounted guard prevents updating state after the component unmounts.
+    let mounted = true;
+
+    const load = async () => {
+      const { data, error } = await supabase
+        .from('sessions')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      if (!mounted) return;
+      if (error) {
+        console.error('Error fetching sessions:', error);
+      } else {
+        setSessions(data || []);
+      }
+      setLoading(false);
+    };
+
+    load();
+
+    return () => {
+      mounted = false;
+    };
   }, []);
 
-  const fetchSessions = async () => {
-    setLoading(true);
-    const { data, error } = await supabase
-      .from('sessions')
-      .select('*')
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      console.error('Error fetching sessions:', error);
-    } else {
-      setSessions(data || []);
-    }
-    setLoading(false);
+  const showToast = (message: string) => {
+    setToast(message);
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2000);
   };
 
   const handleCreateSession = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     if (!newSessionTitle.trim()) return;
 
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return;
+    const title = newSessionTitle.trim();
 
-    const { data, error } = await supabase
-      .from('sessions')
-      .insert([
-        { title: newSessionTitle.trim(), created_by: user.id }
-      ])
-      .select()
-      .maybeSingle();
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    try {
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!user) return;
 
-    if (error || !data) {
-      console.error('Error creating session:', error);
-    } else {
-      setSessions([data, ...sessions]);
-      setNewSessionTitle('');
-      setIsCreating(false);
-      onSelectSession(data);
+      // One key per distinct action (same user/title). A repeat within the
+      // 1s TTL reuses it, so the DB's unique index rejects the duplicate.
+      const idempotencyKey = getOrCreateIdempotencyKey(
+        `idem:session:${user.id}:${title}`
+      );
+
+      const { data, error } = await supabase
+        .from('sessions')
+        .insert([
+          { title, created_by: user.id, idempotency_key: idempotencyKey }
+        ])
+        .select()
+        .maybeSingle();
+
+      if (error) {
+        if (isUniqueViolation(error)) {
+          // Duplicate create rejected — the session already exists.
+          showToast('สร้างแล้ว');
+        } else {
+          console.error('Error creating session:', error);
+        }
+      } else if (data) {
+        setSessions([data, ...sessions]);
+        setNewSessionTitle('');
+        setIsCreating(false);
+        onSelectSession(data);
+      }
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
   };
 
@@ -67,6 +114,11 @@ const SessionDashboard: React.FC<SessionDashboardProps> = ({ onSelectSession }) 
 
   return (
     <div className="max-w-6xl mx-auto p-6 w-full">
+      {toast && (
+        <div className="fixed top-6 left-1/2 -translate-x-1/2 z-[60] bg-indigo-600 text-white text-sm px-4 py-2 rounded-lg shadow-lg">
+          {toast}
+        </div>
+      )}
       <div className="flex justify-between items-center mb-8">
         <div>
           <h1 className="text-3xl font-bold text-gray-900">My Retrospectives</h1>
@@ -101,16 +153,18 @@ const SessionDashboard: React.FC<SessionDashboardProps> = ({ onSelectSession }) 
               <div className="flex justify-end gap-3 mt-6">
                 <button
                   type="button"
+                  disabled={isSubmitting}
                   onClick={() => setIsCreating(false)}
-                  className="px-4 py-2 text-gray-600 hover:text-gray-800 font-medium"
+                  className="px-4 py-2 text-gray-600 hover:text-gray-800 font-medium disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="bg-indigo-600 text-white px-6 py-2 rounded-md font-semibold hover:bg-indigo-700 transition-colors"
+                  disabled={isSubmitting}
+                  className="bg-indigo-600 text-white px-6 py-2 rounded-md font-semibold hover:bg-indigo-700 transition-colors disabled:opacity-50"
                 >
-                  Create & Join
+                  {isSubmitting ? 'Creating…' : 'Create & Join'}
                 </button>
               </div>
             </form>
