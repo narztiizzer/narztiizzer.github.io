@@ -123,7 +123,10 @@ const App: React.FC = () => {
 
     const reconcile = async () => {
       try {
-        const { data: { session } } = await withTimeout(10000, 'Auth check', supabase.auth.getSession());
+        // 3s: with the in-process lock (see services/supabase.ts) this call
+        // either resolves quickly or something is genuinely wedged — fail
+        // fast and keep the cache-painted UI instead of spinning.
+        const { data: { session } } = await withTimeout(3000, 'Auth check', supabase.auth.getSession());
 
         if (session) {
           const profile = await withTimeout(10000, 'Profile fetch', fetchProfile(session.user.id));
