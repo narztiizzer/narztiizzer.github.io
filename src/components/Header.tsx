@@ -22,7 +22,7 @@ const Header: React.FC<HeaderProps> = ({ userName, sessionTitle, onBack, onLogou
   };
 
   return (
-    <header className="bg-white shadow-sm px-6 py-4 flex justify-between items-center z-10">
+    <header className="relative z-20 bg-white shadow-sm px-6 py-4 flex justify-between items-center">
       <div className="flex items-center gap-4">
         {onBack ? (
           <button 
