@@ -133,17 +133,6 @@ const App: React.FC = () => {
           // Keep the cache current for next time (only after a successful
           // profile read, so we never cache a nickname we couldn't verify).
           writeBootCache(session.user.id, profile?.nickname ?? null);
-
-          const urlParams = new URLSearchParams(window.location.search);
-          const sessionIdFromUrl = urlParams.get('session');
-          if (sessionIdFromUrl) {
-            const { data, error } = await withTimeout(10000, 'Session lookup', supabase
-              .from('sessions')
-              .select('*')
-              .eq('id', sessionIdFromUrl)
-              .maybeSingle());
-            if (data && !error) setCurrentSession(data);
-          }
         } else {
           // Real session says logged out — the cache was stale (or there was
           // none). Fall back to the Auth screen, mirroring onAuthStateChange.
@@ -153,6 +142,22 @@ const App: React.FC = () => {
           if (!new URLSearchParams(window.location.search).has('session')) {
             setCurrentSession(null);
           }
+        }
+        // Resolve the shared ?session= link for EVERYONE — logged-in users and
+        // guests alike. This must not live inside the `if (session)` branch:
+        // a real guest has no Supabase session, so the lookup would be skipped
+        // and currentSession would stay null, sending them to the Auth screen
+        // instead of GuestJoin. The sessions table is readable anonymously
+        // (RLS), so no auth is required here.
+        const urlParams = new URLSearchParams(window.location.search);
+        const sessionIdFromUrl = urlParams.get('session');
+        if (sessionIdFromUrl) {
+          const { data, error } = await withTimeout(10000, 'Session lookup', supabase
+            .from('sessions')
+            .select('*')
+            .eq('id', sessionIdFromUrl)
+            .maybeSingle());
+          if (data && !error) setCurrentSession(data);
         }
         // Whichever way the real session resolved, the screen to show is now
         // known — end the guest-link wait (no-op if loading already cleared).
